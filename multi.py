@@ -253,16 +253,24 @@ def scan_courses(fetcher: CourseFetcher, courses) -> List[Dict]:
     """
     records = []
     total_n = len(courses)
+    tty = bool(sys.stdout and sys.stdout.isatty())
     for i, c in enumerate(courses, 1):
-        print("   · 读取进度 %d/%d：%s" % (i, total_n, (c.course_name or "")[:32]))
+        if tty:
+            # 一行原地刷新，别刷 23 行日志
+            print("\r  读取进度 %d/%d  %-36s" % (i, total_n, (c.course_name or "")[:36]),
+                  end="", flush=True)
         try:
             remain, total_v, done_v = estimate_remaining(fetcher, c.class_id)
             records.append({"idx": i, "course": c, "remain": remain,
                             "total": total_v, "done": done_v, "ok": True})
         except Exception as e:
-            print("       ⚠️ 读不到章节：%s" % e)
+            if tty:
+                print()
+            print("       ⚠️ %s 读不到章节：%s" % ((c.course_name or "")[:20], e))
             records.append({"idx": i, "course": c, "remain": None,
                             "total": 0, "done": 0, "ok": False})
+    if tty:
+        print("\r" + " " * 78 + "\r", end="")   # 擦掉进度行
     return records
 
 
@@ -503,7 +511,7 @@ def main() -> int:
                "  python multi.py --index 3,1,2 直接按 3→1→2 顺序刷，不进交互\n"
                "  python multi.py --index 2 --dry-run  只算这门要多久\n",
     )
-    parser.add_argument("--list", action="store_true", help="只列课程和进度，不刷课")
+    parser.add_argument("--list", action="store_true", help="只列还要刷的课程与进度（加 --all 才显示已刷完的）")
     parser.add_argument("--index", help="直接指定顺序，逗号分隔，如 3,1,2（按输入顺序执行；不填则交互询问）")
     parser.add_argument("--all", action="store_true", help="连已完成的课程也列入（已完成视频仍跳过）")
     parser.add_argument("--redo", action="store_true", help="不跳过已完成的视频（慎用，会重刷）")
@@ -545,26 +553,37 @@ def main() -> int:
         return 2
 
     # ---- 逐门读进度（决定哪些课还有得刷，光看 courseStatus 不可靠）----
-    print("\n📡 正在读取每门课的视频进度（共 %d 门，逐门一个请求，稍等）..." % len(courses))
+    print("\n📡 正在读取 %d 门课的视频进度..." % len(courses))
     records = scan_courses(fetcher, courses)
 
-    # ---- 列表 ----
+    # ---- 列表：默认只显示「还要刷」的，已刷完的折成一行统计 ----
+    todo_idx = {r["idx"] for r in records if r["remain"] is None or (r["remain"] or 0) > 0}
+    todo = [r for r in records if r["idx"] in todo_idx]
+    finished = [r for r in records if r["idx"] not in todo_idx]
+    show = records if args.all else todo
+
     print("\n%s" % ("=" * 72))
-    print("📚 课程列表（共 %d 门）" % len(records))
+    if args.all:
+        print("📚 全部课程（共 %d 门，含已刷完）" % len(records))
+    else:
+        print("📚 还要刷的课程（共 %d 门）" % len(todo))
     print("=" * 72)
-    pending = 0
-    for r in records:
+    if not show:
+        print("🎉 全部课程的视频都已看完，没有要刷的内容")
+    for r in show:
         c = r["course"]
         if not r["ok"]:
             mark, extra = "⚠️", "进度读取失败"
-        elif r["remain"] is not None and r["remain"] <= 0:
+        elif (r["remain"] or 0) <= 0:
             mark, extra = "✅", "视频 %d/%d 已看完" % (r["done"], r["total"])
         else:
-            pending += 1
-            mark, extra = "📖", "视频 %d/%d，还需 %s" % (r["done"], r["total"], fmt_duration(r["remain"] or 0))
+            mark, extra = "📖", "视频 %d/%d，还需 %s" % (r["done"], r["total"], fmt_duration(r["remain"]))
         print("[%2d] %s %-30s %s" % (r["idx"], mark, (c.course_name or "")[:30], extra))
     print("=" * 72)
-    print("其中 %d 门还有内容要刷，%d 门已刷完（已刷完的默认不排进计划）" % (pending, len(records) - pending))
+    if args.all:
+        print("共 %d 门：%d 门还要刷，%d 门已刷完" % (len(records), len(todo), len(finished)))
+    else:
+        print("另外 %d 门已刷完，没列出来（想看全部加 --all）" % len(finished))
     print("=" * 72)
 
     if args.list:
