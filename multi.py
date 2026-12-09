@@ -13,15 +13,16 @@ multi.py - 多门课批量刷（一次登录，自动串行刷完，全程无人
 所以本文件做的是：登录一次 → 依次处理多门课（每门都是断点续学、已完成自动跳过）。
 等价于「把 main.py 里选课那一步自动化，并循环 N 门」。
 
-用法：
-    python multi.py                    # 刷所有「未完成」课程
+用法（最常用的是第一种，跑起来照提示输数字就行）：
+    python multi.py                    # 列课程 → 你输序号排顺序 → 确认开刷
     python multi.py --list             # 只列课程和各门进度，不刷
-    python multi.py --index 1,3,5      # 只刷第 1、3、5 门（序号来自 --list / --index 前的列表）
-    python multi.py --all              # 连「已完成」的课程也过一遍（已完成视频仍会跳过）
-    python multi.py --dry-run          # 只打印计划和耗时预估，不发任何请求
-    python multi.py --max 2            # 本次最多刷 2 门
-    python multi.py --interval 20      # 上报间隔改为 20 秒（默认 30）
-    python multi.py --debug            # 打印详细发包日志
+    python multi.py --index 3,1,2      # 不进交互，直接按 3→1→2 的顺序刷
+    python multi.py --index 2 --dry-run  # 只算这一门要多久，不发请求
+    python multi.py --max 2            # 按顺序刷，但最多刷 2 门
+
+交互时：
+    序号用逗号分隔，**按输入顺序执行**（3,1,2 就是先第 3 门、再第 1 门、最后第 2 门）；
+    直接回车 = 全部未完成的课；q = 退出；确认那一步按 Enter 才开始，输 n 可重选。
 
 退出码：0 全部正常；1 有课程失败；2 参数/登录问题
 """
@@ -258,6 +259,31 @@ def estimate_remaining(fetcher: CourseFetcher, class_id: str) -> Tuple[float, in
 
 
 # ---------------------------------------------------------------------------
+def interactive_pick(courses) -> Optional[List[int]]:
+    """跑起来先列课，让用户直接输数字排顺序。
+    返回 [] = 全部未完成；返回 None = 退出；返回列表 = 按这个顺序刷。
+    """
+    total = len(courses)
+    while True:
+        print("")
+        print("👉 输入要刷的课程序号，逗号分隔，**按你输入的顺序执行**")
+        print("   例：3,1,2  →  先刷第 3 门，再第 1 门，最后第 2 门")
+        print("   直接回车 = 全部未完成的课 ；  q = 退出")
+        try:
+            raw = input("序号: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("")
+            return None
+        if raw.lower() in ("q", "quit", "exit"):
+            return None
+        if not raw:
+            return []
+        picked = parse_indexes(raw, total)
+        if picked:
+            return picked
+        # 解析失败（parse_indexes 已经打印原因），再问一次
+
+
 def make_player(auth: BeeLineAuth, cfg: Dict, course, args, relogin) -> AutoPlayer:
     """两个流传版本的 AutoPlayer 签名不同，按实际签名传参，避免直接拷过去就报错：
        - 仓库版   __init__(session, class_id, course_id, sso_id, debug=False, relogin=None)
@@ -300,15 +326,16 @@ def run_course(auth: BeeLineAuth, cfg: Dict, course, args, relogin) -> Dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="芯位平台多课程批量刷（一次登录、串行、无人值守）",
+        description="芯位平台多课批量刷：跑起来先列课程，你输数字排顺序，然后自动一门接一门刷完",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="示例：\n"
-               "  python multi.py --list\n"
-               "  python multi.py --index 1,3,5\n"
-               "  python multi.py --dry-run\n",
+               "  python multi.py               ← 最常用：列课 → 输序号 → 开刷\n"
+               "  python multi.py --list        只看课程和进度\n"
+               "  python multi.py --index 3,1,2 直接按 3→1→2 顺序刷，不进交互\n"
+               "  python multi.py --index 2 --dry-run  只算这门要多久\n",
     )
     parser.add_argument("--list", action="store_true", help="只列课程和进度，不刷课")
-    parser.add_argument("--index", help="只刷指定序号的课程，逗号分隔，如 1,3,5")
+    parser.add_argument("--index", help="直接指定顺序，逗号分隔，如 3,1,2（按输入顺序执行；不填则交互询问）")
     parser.add_argument("--all", action="store_true", help="连已完成的课程也列入（已完成视频仍跳过）")
     parser.add_argument("--redo", action="store_true", help="不跳过已完成的视频（慎用，会重刷）")
     parser.add_argument("--max", type=int, default=0, help="本次最多刷几门（0=不限）")
@@ -347,40 +374,75 @@ def main() -> int:
     if args.list:
         return 0
 
-    # ---- 计划 ----
-    plan = build_plan(courses, args)
-    if not plan:
-        logger.info("没有需要处理的课程（都在 --all 之外，或序号没匹配上）")
-        return 0
-    if args.max and len(plan) > args.max:
-        logger.info("按 --max 只保留前 %d 门", args.max)
-        plan = plan[: args.max]
+    # ---- 交互式排序：默认就跑这一条路径（没有 --index 且是终端时）----
+    interactive = False
+    if not args.index and sys.stdin and sys.stdin.isatty():
+        interactive = True
+        picked = interactive_pick(courses)
+        if picked is None:
+            print("已退出。")
+            return 0
+        if picked:
+            args.index = ",".join(str(i) for i in picked)
 
-    # ---- 预估 ----
-    total_remain = 0.0
-    enriched = []
-    for idx, course, _ in plan:
-        remain, total_v, done_v = estimate_remaining(fetcher, course.class_id)
-        enriched.append((idx, course, remain, total_v, done_v))
-        total_remain += remain
+    while True:
+        # ---- 计划 ----
+        plan = build_plan(courses, args)
+        if not plan:
+            logger.info("没有需要处理的课程（序号没匹配上，或该加 --all 把已完成的也列进来）")
+            return 0
+        if args.max and len(plan) > args.max:
+            logger.info("按 --max 只保留前 %d 门", args.max)
+            plan = plan[: args.max]
 
-    print("\n🗂️  本次计划（串行执行，共 %d 门）" % len(enriched))
-    print("-" * 72)
-    for idx, course, remain, total_v, done_v in enriched:
-        print("[%2d] %-26s 视频 %d/%d 已完成，预计还需 %s" % (
-            idx, (course.course_name or "")[:26], done_v, total_v, fmt_duration(remain)))
-    print("-" * 72)
-    print("⏱️  合计预计耗时：%s（按 1 倍速、间隔 %d 秒估算）" % (fmt_duration(total_remain), args.interval))
-    print("    期间电脑不能睡眠、窗口不能关；中断也没关系，下次运行会从断点继续。")
-    print("-" * 72)
+        # ---- 预估 ----
+        total_remain = 0.0
+        enriched = []
+        for idx, course, _ in plan:
+            remain, total_v, done_v = estimate_remaining(fetcher, course.class_id)
+            enriched.append((idx, course, remain, total_v, done_v))
+            total_remain += remain
 
-    if args.dry_run:
-        print("🔍 --dry-run：只做预估，未发送任何刷课请求。")
-        return 0
+        print("\n🗂️  执行顺序（串行，共 %d 门）" % len(enriched))
+        print("-" * 72)
+        for i, (idx, course, remain, total_v, done_v) in enumerate(enriched, 1):
+            print(" %d. [%2d] %-24s 视频 %d/%d 已完成，预计还需 %s" % (
+                i, idx, (course.course_name or "")[:24], done_v, total_v, fmt_duration(remain)))
+        print("-" * 72)
+        print("⏱️  合计预计耗时：%s（按 1 倍速、间隔 %d 秒估算）" % (fmt_duration(total_remain), args.interval))
+        print("    期间电脑不能睡眠、窗口不能关；中断也没关系，下次运行会从断点继续。")
+        print("-" * 72)
 
-    if total_remain <= 0:
-        logger.info("这些课程的视频都已完成，没有要刷的内容")
-        return 0
+        if args.dry_run:
+            print("🔍 --dry-run：只做预估，未发送任何刷课请求。")
+            return 0
+
+        if total_remain <= 0:
+            logger.info("这些课程的视频都已完成，没有要刷的内容")
+            return 0
+
+        if not interactive:
+            break
+
+        # 交互模式下确认一次（毕竟要挂好几个小时）
+        try:
+            ans = input("👉 按 Enter 开始刷；输入 n 重新选课；q 退出: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("")
+            return 0
+        if ans in ("q", "quit", "exit"):
+            print("已退出。")
+            return 0
+        if ans not in ("n", "no"):
+            break
+        # 重选：清掉上次的选择再问一遍（不用重新登录）
+        args.index = ""
+        picked = interactive_pick(courses)
+        if picked is None:
+            print("已退出。")
+            return 0
+        if picked:
+            args.index = ",".join(str(i) for i in picked)
 
     # ---- 执行 ----
     relogin = make_relogin(auth, cfg)
