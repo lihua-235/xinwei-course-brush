@@ -3,6 +3,7 @@ config.json
 session.json
 *.log
 batch_summary_*.txt
+.multi.lock
 
 # Python
 __pycache__/

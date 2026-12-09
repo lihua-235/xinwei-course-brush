@@ -30,6 +30,7 @@ multi.py - 多门课批量刷（一次登录，自动串行刷完，全程无人
 """
 
 import argparse
+import atexit
 import inspect
 import json
 import logging
@@ -54,6 +55,7 @@ for _stream in (sys.stdout, sys.stderr):
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 SESSION_FILE = os.path.join(BASE_DIR, "session.json")
+LOCK_FILE = os.path.join(BASE_DIR, ".multi.lock")
 STAMP = datetime.now().strftime("%Y%m%d_%H%M%S")
 LOG_FILE = os.path.join(BASE_DIR, "batch_%s.log" % STAMP)
 SUMMARY_FILE = os.path.join(BASE_DIR, "batch_summary_%s.txt" % STAMP)
@@ -303,6 +305,96 @@ def estimate_remaining(fetcher: CourseFetcher, class_id: str) -> Tuple[float, in
 
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 单实例锁：同一目录只允许一个 multi.py 真正刷课
+#   教训（2026-12-10）：同时开两个窗口刷同一账号，两个进程会互相把对方的
+#   "当前视频"切走，平台就回「本次学习记录未能通过校验，请刷新页面后从上次
+#   进度继续学习」，结果两边都刷不动，还各自把视频撂在半路。
+# ---------------------------------------------------------------------------
+def _pid_alive(pid: int) -> bool:
+    """这个进程号现在是否还活着（跨平台，不依赖 psutil）"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = ctypes.windll.kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == STILL_ACTIVE
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return True   # 判断不了就当它在跑，宁可拦一下也别互踩
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def acquire_lock(force: bool = False):
+    """拿单实例锁。返回 (ok, 说明)。force=True 时忽略已有锁。"""
+    try:
+        if os.path.exists(LOCK_FILE):
+            info = {}
+            try:
+                with open(LOCK_FILE, "r", encoding="utf-8") as f:
+                    info = json.load(f) or {}
+            except Exception:
+                info = {}
+            other = info.get("pid")
+            try:
+                other = int(other) if other else 0
+            except (TypeError, ValueError):
+                other = 0
+            if other and other != os.getpid() and not force:
+                if _pid_alive(other):
+                    return False, (
+                        "已经有一个 multi.py 在跑（PID %d，启动于 %s）。\n"
+                        "  同一账号同时开两个会互相切走对方的视频，平台会回"
+                        "「本次学习记录未能通过校验」。\n"
+                        "  处理：把那个窗口关掉再重试；确认它已经不在就再加 --force 强开。"
+                        % (other, info.get("started", "?")))
+                print("⚠️ 发现上次残留的锁（PID %d 已不在），自动清理" % other)
+            os.remove(LOCK_FILE)
+
+        with open(LOCK_FILE, "w", encoding="utf-8") as f:
+            json.dump({
+                "pid": os.getpid(),
+                "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "cwd": BASE_DIR,
+            }, f, ensure_ascii=False)
+        return True, ""
+    except Exception as e:
+        print("⚠️ 单实例锁创建失败（不影响本次运行）: %s" % e)
+        return True, ""
+
+
+def release_lock():
+    """只删自己写的锁，别把别人的删掉"""
+    try:
+        if not os.path.exists(LOCK_FILE):
+            return
+        with open(LOCK_FILE, "r", encoding="utf-8") as f:
+            info = json.load(f) or {}
+        if int(info.get("pid") or 0) == os.getpid():
+            os.remove(LOCK_FILE)
+    except Exception:
+        pass
+
+
 def _looks_like_indexes(text: str) -> bool:
     """判断这串输入是不是"课程序号"（8,4 / 8，4 / 8 4 都算）"""
     return bool(re.fullmatch(r"[0-9\s,，;；、]+", text or ""))
@@ -420,10 +512,22 @@ def main() -> int:
     parser.add_argument("--reuse-only", action="store_true",
                         help="只复用 session.json，绝不重新登录（用来在刷课进行中安全地看进度，不会顶掉刷课窗口）")
     parser.add_argument("--debug", action="store_true", help="打印详细发包日志")
+    parser.add_argument("--force", action="store_true",
+                        help="无视单实例锁强行启动（只在确认另一个窗口已经真没了时用）")
     args = parser.parse_args()
 
     if args.interval <= 0:
         args.interval = 30
+
+    # 只读用法（--list / --dry-run）不占锁：这样刷课进行中可以另开窗口查进度
+    if not args.list and not args.dry_run:
+        ok, why = acquire_lock(force=args.force)
+        if not ok:
+            print("\n❌ 拒绝启动：\n  " + why)
+            return 3
+        atexit.register(release_lock)
+        print("🔒 已获得单实例锁（本窗口 PID %d）" % os.getpid())
+
     setup_logging()
 
     cfg = load_config()
