@@ -443,8 +443,8 @@ def interactive_pick(records) -> Optional[List[int]]:
     total = len(records)
     while True:
         print("")
-        print("👉 输入要刷的课程序号，逗号分隔，**按你输入的顺序执行**")
-        print("   例：8,4  →  先刷第 8 门，再第 4 门")
+        print("👉 输入要刷的课程序号（就是上面方括号里的数字），逗号分隔，**按你输入的顺序执行**")
+        print("   例：8,7  →  先刷 [8] 那门，再刷 [7] 那门（可以跳着输，比如只刷 [15]）")
         print("   直接回车 = 全部还有内容要刷的课（已刷完的会自动跳过） ；  q = 退出")
         try:
             raw = input("序号: ").strip()
