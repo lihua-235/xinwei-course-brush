@@ -145,8 +145,8 @@ python multi.py --max 2               # 按顺序刷，最多 2 门
 
 跑完会打印一张汇总表（每门课完成/跳过/失败/用时），并落两个文件：
 
-- `batch_<时间>.log` —— 详细日志
-- `batch_summary_<时间>.txt` —— 汇总表
+- `日志\batch_<时间>.log` —— 详细日志
+- `日志\batch_summary_<时间>.txt` —— 汇总表
 
 刷课过程中每 30 秒有一行进度（`30/1200s (2.5%) | data=1`），看到 `x/xxxxs` 在涨就是在正常刷。
 进入每个视频后有 30 秒「等待模拟播放起手」，所以第一条上报会在 30~60 秒后出现。
@@ -200,7 +200,7 @@ python multi.py --list --reuse-only
 同一账号在其他地方（网页端、手机 App、另一台电脑）登录了，把这里的会话顶掉了。平台是单会话机制，程序会自动重新登录恢复，但**刷课期间请勿在其他地方登录同一账号**。
 
 **进度不动或全部失败**
-可能是平台接口改版，请查看 `brush_course.log` 中的错误信息。
+可能是平台接口改版，请查看 `日志\brush_course.log` 中的错误信息。
 
 **能同时刷两个账号吗？**
 不能，也不建议尝试：平台单会话，两个账号各自的进程倒是互不影响，但同一台机器上跑多个账号，
@@ -226,8 +226,9 @@ python multi.py --list --reuse-only
 | `course_fetcher.py` | 拉取课程列表、解析章节树 |
 | `config.json` | 运行后自动生成，保存账号与选课结果（**明文，切勿提交**） |
 | `session.json` | 运行后自动生成，保存登录凭证（**切勿提交**） |
-| `brush_course.log` | `main.py` 的运行日志 |
-| `batch_<时间>.log` / `batch_summary_<时间>.txt` | `multi.py` 的运行日志与汇总表 |
+| `日志\brush_course.log` | `main.py` 的运行日志（手工归档，`main.py` 下次仍会在根目录新建） |
+| `日志\batch_<时间>.log` / `日志\batch_summary_<时间>.txt` | `multi.py` 的运行日志与汇总表 |
+| `.multi.lock` | 单实例锁（运行时生成，可删） |
 
 > `config.json`、`session.json`、`*.log`、`batch_summary_*.txt`、`__pycache__/` 已在 `.gitignore` 中排除。
 

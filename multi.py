@@ -57,8 +57,10 @@ CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 SESSION_FILE = os.path.join(BASE_DIR, "session.json")
 LOCK_FILE = os.path.join(BASE_DIR, ".multi.lock")
 STAMP = datetime.now().strftime("%Y%m%d_%H%M%S")
-LOG_FILE = os.path.join(BASE_DIR, "batch_%s.log" % STAMP)
-SUMMARY_FILE = os.path.join(BASE_DIR, "batch_summary_%s.txt" % STAMP)
+# 日志/汇总统一放 日志\ 子目录，根目录只留脚本和配置（不然几十个 batch_*.log 会糊满面）
+LOG_DIR = os.path.join(BASE_DIR, "日志")
+LOG_FILE = os.path.join(LOG_DIR, "batch_%s.log" % STAMP)
+SUMMARY_FILE = os.path.join(LOG_DIR, "batch_summary_%s.txt" % STAMP)
 
 logger = logging.getLogger("multi")
 logger.setLevel(logging.INFO)
@@ -80,6 +82,7 @@ def setup_logging():
     root.setLevel(logging.INFO)
     fmt = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
     try:
+        os.makedirs(LOG_DIR, exist_ok=True)
         fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
         fh.setFormatter(fmt)
         root.addHandler(fh)
@@ -717,6 +720,7 @@ def main() -> int:
     text = "\n".join(lines)
     print("\n" + text)
     try:
+        os.makedirs(LOG_DIR, exist_ok=True)
         with open(SUMMARY_FILE, "w", encoding="utf-8") as f:
             f.write(text + "\n")
         print("📄 汇总已保存：%s" % SUMMARY_FILE)
