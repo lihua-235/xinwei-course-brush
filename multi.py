@@ -18,6 +18,8 @@ multi.py - 多门课批量刷（一次登录，自动串行刷完，全程无人
     python multi.py --list             # 只列课程和各门进度，不刷
     python multi.py --index 3,1,2      # 不进交互，直接按 3→1→2 的顺序刷
     python multi.py --index 2 --dry-run  # 只算这一门要多久，不发请求
+    python multi.py --list --reuse-only  # 刷课进行中查进度：只复用会话、绝不重登，
+                                         # 不会把正在刷课的那个窗口顶下线
     python multi.py --max 2            # 按顺序刷，但最多刷 2 门
 
 交互时：
@@ -62,25 +64,30 @@ logger.addHandler(logging.NullHandler())
 
 
 def setup_logging():
-    """真正开跑时才建日志文件（--help / --list 这类不该留下空日志）"""
-    for h in list(logger.handlers):
-        if isinstance(h, logging.NullHandler):
-            logger.removeHandler(h)
-        if isinstance(h, logging.FileHandler):
-            return
-    _fmt = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+    """真正开跑时才建日志文件，并且要配 **根 logger**。
+
+    踩过的坑：只给 `multi` 这个 logger 加 handler 是没用的——
+    刷课的每条进度（▶️ 标题、123/600s (20.5%)）都是 auto_player 模块里的
+    logging.getLogger(__name__) 打的，它们只往根 logger 冒泡。根 logger 没 handler，
+    INFO 就直接被丢掉，于是"开始刷课"之后一片安静，像卡死了。
+    main.py 用的是 logging.basicConfig（配根），所以那边一直正常。
+    """
+    root = logging.getLogger()
+    if getattr(root, "_multi_logging_ready", False):
+        return
+    root.setLevel(logging.INFO)
+    fmt = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
     try:
         fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
-        fh.setFormatter(_fmt)
-        logger.addHandler(fh)
+        fh.setFormatter(fmt)
+        root.addHandler(fh)
     except Exception:
         pass
-    if not any(isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
-               for h in logger.handlers):
-        sh = logging.StreamHandler()
-        sh.setFormatter(_fmt)
-        logger.addHandler(sh)
+    sh = logging.StreamHandler()
+    sh.setFormatter(fmt)
+    root.addHandler(sh)
     logging.getLogger("urllib3").setLevel(logging.WARNING)
+    root._multi_logging_ready = True
 
 
 # ---------------------------------------------------------------------------
@@ -132,11 +139,17 @@ def save_config(cfg: Dict):
         logger.warning("保存 config.json 失败（不影响本次运行）: %s", e)
 
 
-def ensure_login(cfg: Dict) -> Optional[BeeLineAuth]:
+def ensure_login(cfg: Dict, reuse_only: bool = False) -> Optional[BeeLineAuth]:
     auth = BeeLineAuth()
     if auth.load_session(SESSION_FILE):
         logger.info("✅ 复用已保存的会话（session.json）")
         return auth
+
+    if reuse_only:
+        logger.error("❌ session.json 不存在或已失效；--reuse-only 模式下不会重新登录"
+                     "（重新登录会把正在刷课的那个窗口顶下线，它就开始 401 重登）。"
+                     "等刷课结束后再用，或去掉 --reuse-only。")
+        return None
 
     username = (cfg.get("username") or "").strip()
     password = (cfg.get("password") or "").strip()
@@ -404,6 +417,8 @@ def main() -> int:
     parser.add_argument("--step", type=int, default=30, help="每次上报的步长秒数，默认 30")
     parser.add_argument("--sleep", type=float, default=5.0, help="两门课之间休息秒数，默认 5")
     parser.add_argument("--dry-run", action="store_true", help="只打印计划与耗时预估，不发刷课请求")
+    parser.add_argument("--reuse-only", action="store_true",
+                        help="只复用 session.json，绝不重新登录（用来在刷课进行中安全地看进度，不会顶掉刷课窗口）")
     parser.add_argument("--debug", action="store_true", help="打印详细发包日志")
     args = parser.parse_args()
 
@@ -412,7 +427,7 @@ def main() -> int:
     setup_logging()
 
     cfg = load_config()
-    auth = ensure_login(cfg)
+    auth = ensure_login(cfg, reuse_only=args.reuse_only)
     if auth is None:
         return 2
 
