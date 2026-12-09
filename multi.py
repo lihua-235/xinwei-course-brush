@@ -27,6 +27,7 @@ multi.py - 多门课批量刷（一次登录，自动串行刷完，全程无人
 """
 
 import argparse
+import inspect
 import json
 import logging
 import os
@@ -55,15 +56,29 @@ SUMMARY_FILE = os.path.join(BASE_DIR, "batch_summary_%s.txt" % STAMP)
 
 logger = logging.getLogger("multi")
 logger.setLevel(logging.INFO)
-_fmt = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
-_fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
-_fh.setFormatter(_fmt)
-_sh = logging.StreamHandler()
-_sh.setFormatter(_fmt)
-logger.addHandler(_fh)
-logger.addHandler(_sh)
-# 第三方库的噪声压掉，日志只留自己的
-logging.getLogger("urllib3").setLevel(logging.WARNING)
+logger.addHandler(logging.NullHandler())
+
+
+def setup_logging():
+    """真正开跑时才建日志文件（--help / --list 这类不该留下空日志）"""
+    for h in list(logger.handlers):
+        if isinstance(h, logging.NullHandler):
+            logger.removeHandler(h)
+        if isinstance(h, logging.FileHandler):
+            return
+    _fmt = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+    try:
+        fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
+        fh.setFormatter(_fmt)
+        logger.addHandler(fh)
+    except Exception:
+        pass
+    if not any(isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+               for h in logger.handlers):
+        sh = logging.StreamHandler()
+        sh.setFormatter(_fmt)
+        logger.addHandler(sh)
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
 
 
 # ---------------------------------------------------------------------------
@@ -243,17 +258,37 @@ def estimate_remaining(fetcher: CourseFetcher, class_id: str) -> Tuple[float, in
 
 
 # ---------------------------------------------------------------------------
-def run_course(auth: BeeLineAuth, cfg: Dict, course, args, relogin) -> Dict:
-    player = AutoPlayer(
-        session=auth.get_session(),
-        class_id=course.class_id,
-        course_id=course.course_id,
-        sso_id=cfg.get("userSsoId", "") or "",
-        debug=args.debug,
-        relogin=relogin,
-    )
+def make_player(auth: BeeLineAuth, cfg: Dict, course, args, relogin) -> AutoPlayer:
+    """两个流传版本的 AutoPlayer 签名不同，按实际签名传参，避免直接拷过去就报错：
+       - 仓库版   __init__(session, class_id, course_id, sso_id, debug=False, relogin=None)
+                  上报间隔读 self.REPORT_INTERVAL
+       - 本地增强版 __init__(..., relogin=None, interval=None)
+                  上报间隔读 self.interval（REPORT_INTERVAL 已不参与）
+    """
+    sig = inspect.signature(AutoPlayer.__init__).parameters
+    kwargs = {
+        "session": auth.get_session(),
+        "class_id": course.class_id,
+        "course_id": course.course_id,
+        "sso_id": cfg.get("userSsoId", "") or "",
+        "debug": args.debug,
+    }
+    if "relogin" in sig:
+        kwargs["relogin"] = relogin
+    if "interval" in sig:
+        kwargs["interval"] = args.interval
+
+    player = AutoPlayer(**kwargs)
     player.STEP_SIZE = args.step
-    player.REPORT_INTERVAL = args.interval
+    if hasattr(player, "interval"):
+        player.interval = args.interval
+    else:
+        player.REPORT_INTERVAL = args.interval
+    return player
+
+
+def run_course(auth: BeeLineAuth, cfg: Dict, course, args, relogin) -> Dict:
+    player = make_player(auth, cfg, course, args, relogin)
 
     if not player.enter_class():
         logger.error("❌ 进入课程失败：%s", course.course_name)
@@ -286,6 +321,7 @@ def main() -> int:
 
     if args.interval <= 0:
         args.interval = 30
+    setup_logging()
 
     cfg = load_config()
     auth = ensure_login(cfg)
