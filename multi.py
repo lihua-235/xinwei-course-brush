@@ -32,6 +32,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import sys
 import time
 from datetime import datetime
@@ -207,8 +208,9 @@ def fmt_duration(seconds: float) -> str:
 
 
 def parse_indexes(raw: str, total: int) -> Optional[List[int]]:
+    """解析「8,4」这类输入：半角/全角逗号、分号、顿号、空格都当分隔符，顺序保留。"""
     out = []
-    for part in (raw or "").replace("，", ",").split(","):
+    for part in re.split(r"[,，;；、\s]+", (raw or "").strip()):
         part = part.strip()
         if not part:
             continue
@@ -288,6 +290,36 @@ def estimate_remaining(fetcher: CourseFetcher, class_id: str) -> Tuple[float, in
 
 
 # ---------------------------------------------------------------------------
+def _looks_like_indexes(text: str) -> bool:
+    """判断这串输入是不是"课程序号"（8,4 / 8，4 / 8 4 都算）"""
+    return bool(re.fullmatch(r"[0-9\s,，;；、]+", text or ""))
+
+
+def decide_confirm(text: str, total: int) -> Tuple[str, Optional[List[int]]]:
+    """解析确认那一步的输入。返回 (动作, 序号列表)：
+
+    start    = 空回车，按当前计划开刷
+    quit     = q
+    reselect = n，回到序号提示重选
+    replan   = 直接输了序号（如 8,4），按新顺序重排
+    retry    = 看不懂，重问（绝不默认开刷）
+    """
+    ans = (text or "").strip()
+    low = ans.lower()
+    if low in ("q", "quit", "exit"):
+        return "quit", None
+    if not ans:
+        return "start", None
+    if low in ("n", "no"):
+        return "reselect", None
+    if _looks_like_indexes(ans):
+        picked = parse_indexes(ans, total)
+        if picked:
+            return "replan", picked
+        return "retry", None
+    return "retry", None
+
+
 def interactive_pick(records) -> Optional[List[int]]:
     """跑起来先列课，让用户直接输数字排顺序。
     返回 [] = 全部还有内容要刷的课；返回 None = 退出；返回列表 = 按这个顺序刷。
@@ -296,8 +328,8 @@ def interactive_pick(records) -> Optional[List[int]]:
     while True:
         print("")
         print("👉 输入要刷的课程序号，逗号分隔，**按你输入的顺序执行**")
-        print("   例：3,1,2  →  先刷第 3 门，再第 1 门，最后第 2 门")
-        print("   直接回车 = 全部未完成的课 ；  q = 退出")
+        print("   例：8,4  →  先刷第 8 门，再第 4 门")
+        print("   直接回车 = 全部还有内容要刷的课（已刷完的会自动跳过） ；  q = 退出")
         try:
             raw = input("序号: ").strip()
         except (EOFError, KeyboardInterrupt):
@@ -468,20 +500,29 @@ def main() -> int:
 
         # 交互模式下确认一次（毕竟要挂好几个小时）
         try:
-            ans = input("👉 按 Enter 开始刷；输入 n 重新选课；q 退出: ").strip().lower()
+            ans = input("👉 按 Enter 开始刷；也可以直接输序号重排（如 8,4）；n 重选；q 退出: ")
         except (EOFError, KeyboardInterrupt):
             print("")
             return 0
-        if ans in ("q", "quit", "exit"):
+        action, payload = decide_confirm(ans, len(records))
+        if action == "quit":
             print("已退出。")
             return 0
-        if ans not in ("n", "no"):
+        if action == "start":
             break
-        # 重选：只重新选课，不再重复读进度
-        picked = interactive_pick(records)
-        if picked is None:
-            print("已退出。")
-            return 0
+        if action == "reselect":
+            newpicked = interactive_pick(records)
+            if newpicked is None:
+                print("已退出。")
+                return 0
+            picked = newpicked
+            continue
+        if action == "replan":
+            picked = payload
+            print("✅ 已改成这个顺序，重新排一遍计划：")
+            continue
+        # retry：看不懂就重问，绝不默认开跑
+        print("看不懂这个输入。直接回车＝开刷 / 输序号如 8,4＝重排 / n＝重选 / q＝退出")
 
     # ---- 执行 ----
     relogin = make_relogin(auth, cfg)
