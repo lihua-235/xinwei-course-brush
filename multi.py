@@ -224,27 +224,54 @@ def parse_indexes(raw: str, total: int) -> Optional[List[int]]:
     return out
 
 
-def build_plan(courses, args) -> List[Tuple[int, object, float]]:
-    """返回 [(序号, CourseInfo, 预计剩余秒数)]"""
-    plan = []
-    for idx, course in enumerate(courses, 1):
-        if args.index:
-            continue
-        if course.is_completed and not args.all:
-            continue
-        plan.append((idx, course, 0.0))
-    if args.index:
-        picked = parse_indexes(args.index, len(courses))
-        if picked is None:
-            return []
-        for i in picked:
-            plan.append((i, courses[i - 1], 0.0))
-    return plan
+def scan_courses(fetcher: CourseFetcher, courses) -> List[Dict]:
+    """逐门读章节树，算出「视频 已完成/总数」和「还剩多少秒」。
+
+    为什么必须逐门读而不能用 courseStatus：平台里「课程状态=已完成」和
+    「视频全看完」是两回事——很多课视频都 40/40 了，courseStatus 还是 1（学习中），
+    只看 courseStatus 会把已经刷完的课又排进计划，白等一轮。
+    """
+    records = []
+    total_n = len(courses)
+    for i, c in enumerate(courses, 1):
+        print("   · 读取进度 %d/%d：%s" % (i, total_n, (c.course_name or "")[:32]))
+        try:
+            remain, total_v, done_v = estimate_remaining(fetcher, c.class_id)
+            records.append({"idx": i, "course": c, "remain": remain,
+                            "total": total_v, "done": done_v, "ok": True})
+        except Exception as e:
+            print("       ⚠️ 读不到章节：%s" % e)
+            records.append({"idx": i, "course": c, "remain": None,
+                            "total": 0, "done": 0, "ok": False})
+    return records
+
+
+def build_plan(records: List[Dict], picked: Optional[List[int]], include_done: bool = False) -> List[Dict]:
+    """决定刷哪些、按什么顺序。
+
+    picked 有值 → 严格按用户给的顺序（哪怕这门已完成，也照排，执行时会跳过）
+    picked 为空 → 自动排除「已经没剩东西」的课（remain == 0 / 视频全完成）
+    include_done=True（--all）→ 连已完成的也排进去
+    """
+    if picked:
+        by_idx = {r["idx"]: r for r in records}
+        return [by_idx[i] for i in picked if i in by_idx]
+    if include_done:
+        return list(records)
+    out = []
+    for r in records:
+        if r["remain"] is None:          # 读取失败的保留，别静默丢掉
+            out.append(r)
+        elif r["remain"] > 0:
+            out.append(r)
+    return out
 
 
 def estimate_remaining(fetcher: CourseFetcher, class_id: str) -> Tuple[float, int, int]:
     """估算这门课剩余需要多久（秒），以及 (总视频数, 已完成数)"""
     chapters = fetcher.fetch_chapters(class_id)
+    if not chapters:
+        raise RuntimeError("章节列表为空")
     remain = 0.0
     total = done = 0
     for ch in chapters:
@@ -255,15 +282,17 @@ def estimate_remaining(fetcher: CourseFetcher, class_id: str) -> Tuple[float, in
                 continue
             left = float(v.total_time or 0) - float(v.study_time or 0)
             remain += max(0.0, left)
+    if total == 0:
+        raise RuntimeError("没解析到视频节点")
     return remain, total, done
 
 
 # ---------------------------------------------------------------------------
-def interactive_pick(courses) -> Optional[List[int]]:
+def interactive_pick(records) -> Optional[List[int]]:
     """跑起来先列课，让用户直接输数字排顺序。
-    返回 [] = 全部未完成；返回 None = 退出；返回列表 = 按这个顺序刷。
+    返回 [] = 全部还有内容要刷的课；返回 None = 退出；返回列表 = 按这个顺序刷。
     """
-    total = len(courses)
+    total = len(records)
     while True:
         print("")
         print("👉 输入要刷的课程序号，逗号分隔，**按你输入的顺序执行**")
@@ -361,14 +390,27 @@ def main() -> int:
         logger.error("❌ 没有取到课程列表（可能是接口改版，或账号下确实没有课程）")
         return 2
 
+    # ---- 逐门读进度（决定哪些课还有得刷，光看 courseStatus 不可靠）----
+    print("\n📡 正在读取每门课的视频进度（共 %d 门，逐门一个请求，稍等）..." % len(courses))
+    records = scan_courses(fetcher, courses)
+
     # ---- 列表 ----
     print("\n%s" % ("=" * 72))
-    print("📚 课程列表（共 %d 门）" % len(courses))
+    print("📚 课程列表（共 %d 门）" % len(records))
     print("=" * 72)
-    for i, c in enumerate(courses, 1):
-        flag = "✅" if c.is_completed else "📖"
-        print("[%2d] %s %-28s %-10s 进度 %5.1f%%" % (
-            i, flag, (c.course_name or "")[:28], (c.teacher_name or "")[:10], c.progress_percent))
+    pending = 0
+    for r in records:
+        c = r["course"]
+        if not r["ok"]:
+            mark, extra = "⚠️", "进度读取失败"
+        elif r["remain"] is not None and r["remain"] <= 0:
+            mark, extra = "✅", "视频 %d/%d 已看完" % (r["done"], r["total"])
+        else:
+            pending += 1
+            mark, extra = "📖", "视频 %d/%d，还需 %s" % (r["done"], r["total"], fmt_duration(r["remain"] or 0))
+        print("[%2d] %s %-30s %s" % (r["idx"], mark, (c.course_name or "")[:30], extra))
+    print("=" * 72)
+    print("其中 %d 门还有内容要刷，%d 门已刷完（已刷完的默认不排进计划）" % (pending, len(records) - pending))
     print("=" * 72)
 
     if args.list:
@@ -376,38 +418,38 @@ def main() -> int:
 
     # ---- 交互式排序：默认就跑这一条路径（没有 --index 且是终端时）----
     interactive = False
+    picked: Optional[List[int]] = None
     if not args.index and sys.stdin and sys.stdin.isatty():
         interactive = True
-        picked = interactive_pick(courses)
+        picked = interactive_pick(records)
         if picked is None:
             print("已退出。")
             return 0
-        if picked:
-            args.index = ",".join(str(i) for i in picked)
 
     while True:
-        # ---- 计划 ----
-        plan = build_plan(courses, args)
+        # ---- 计划：严格按用户给的顺序；没给就自动排除已刷完的 ----
+        plan = build_plan(records, picked, include_done=args.all)
         if not plan:
-            logger.info("没有需要处理的课程（序号没匹配上，或该加 --all 把已完成的也列进来）")
+            print("\n✅ 这些课都已经刷完了，没有要处理的内容（加 --all 可以把已完成的也排进来）")
             return 0
         if args.max and len(plan) > args.max:
             logger.info("按 --max 只保留前 %d 门", args.max)
             plan = plan[: args.max]
 
-        # ---- 预估 ----
-        total_remain = 0.0
-        enriched = []
-        for idx, course, _ in plan:
-            remain, total_v, done_v = estimate_remaining(fetcher, course.class_id)
-            enriched.append((idx, course, remain, total_v, done_v))
-            total_remain += remain
+        total_remain = sum((r["remain"] or 0) for r in plan)
+        pending_in_plan = sum(1 for r in plan if (r["remain"] or 0) > 0)
 
-        print("\n🗂️  执行顺序（串行，共 %d 门）" % len(enriched))
+        print("\n🗂️  执行顺序（串行，共 %d 门，其中 %d 门有内容可刷）" % (len(plan), pending_in_plan))
         print("-" * 72)
-        for i, (idx, course, remain, total_v, done_v) in enumerate(enriched, 1):
-            print(" %d. [%2d] %-24s 视频 %d/%d 已完成，预计还需 %s" % (
-                i, idx, (course.course_name or "")[:24], done_v, total_v, fmt_duration(remain)))
+        for i, r in enumerate(plan, 1):
+            c = r["course"]
+            if not r["ok"]:
+                tail = "进度读取失败，仍会尝试"
+            elif (r["remain"] or 0) <= 0:
+                tail = "视频 %d/%d 已看完 —— 跑到了会自动跳过" % (r["done"], r["total"])
+            else:
+                tail = "视频 %d/%d，预计还需 %s" % (r["done"], r["total"], fmt_duration(r["remain"]))
+            print(" %d. [%2d] %-24s %s" % (i, r["idx"], (c.course_name or "")[:24], tail))
         print("-" * 72)
         print("⏱️  合计预计耗时：%s（按 1 倍速、间隔 %d 秒估算）" % (fmt_duration(total_remain), args.interval))
         print("    期间电脑不能睡眠、窗口不能关；中断也没关系，下次运行会从断点继续。")
@@ -418,7 +460,7 @@ def main() -> int:
             return 0
 
         if total_remain <= 0:
-            logger.info("这些课程的视频都已完成，没有要刷的内容")
+            print("\n✅ 这些课的视频都已看完，没有要刷的内容")
             return 0
 
         if not interactive:
@@ -435,27 +477,31 @@ def main() -> int:
             return 0
         if ans not in ("n", "no"):
             break
-        # 重选：清掉上次的选择再问一遍（不用重新登录）
-        args.index = ""
-        picked = interactive_pick(courses)
+        # 重选：只重新选课，不再重复读进度
+        picked = interactive_pick(records)
         if picked is None:
             print("已退出。")
             return 0
-        if picked:
-            args.index = ",".join(str(i) for i in picked)
 
     # ---- 执行 ----
     relogin = make_relogin(auth, cfg)
     results = []
     started = time.time()
 
-    for order, (idx, course, remain, total_v, done_v) in enumerate(enriched, 1):
+    for order, r in enumerate(plan, 1):
+        idx, course = r["idx"], r["course"]
+        remain = r["remain"] or 0
+        if remain <= 0 and r["ok"]:
+            print("\n⏭️  [%d/%d] %s 已刷完，跳过" % (order, len(plan), course.course_name))
+            results.append({"course": course, "ok": True, "stats": {}, "reason": "",
+                            "elapsed": 0.0, "skipped_course": True})
+            continue
         print("\n%s" % ("=" * 72))
-        print("▶️  [%d/%d] 开始：%s（约 %s）" % (order, len(enriched), course.course_name, fmt_duration(remain)))
+        print("▶️  [%d/%d] 开始：%s（约 %s）" % (order, len(plan), course.course_name, fmt_duration(remain)))
         print("=" * 72)
         t0 = time.time()
         try:
-            r = run_course(auth, cfg, course, args, relogin)
+            r2 = run_course(auth, cfg, course, args, relogin)
         except KeyboardInterrupt:
             print("\n⚠️ 收到中断，正在收尾...")
             results.append({"course": course, "ok": False, "stats": {}, "reason": "用户中断",
@@ -463,19 +509,19 @@ def main() -> int:
             break
         except Exception as e:
             logger.error("❌ 课程异常：%s: %s", type(e).__name__, e)
-            r = {"ok": False, "stats": {}, "reason": "%s: %s" % (type(e).__name__, e)}
+            r2 = {"ok": False, "stats": {}, "reason": "%s: %s" % (type(e).__name__, e)}
 
-        r.update({"course": course, "elapsed": time.time() - t0})
-        results.append(r)
-        st = r.get("stats") or {}
-        if r["ok"]:
+        r2.update({"course": course, "elapsed": time.time() - t0})
+        results.append(r2)
+        st = r2.get("stats") or {}
+        if r2["ok"]:
             print("✅ 完成：完成 %s / 跳过 %s / 失败 %s，用时 %s" % (
                 st.get("completed_videos", 0), st.get("skipped_videos", 0),
-                st.get("failed_videos", 0), fmt_duration(r["elapsed"])))
+                st.get("failed_videos", 0), fmt_duration(r2["elapsed"])))
         else:
-            print("❌ 未完成：%s" % r["reason"])
+            print("❌ 未完成：%s" % r2["reason"])
 
-        if order < len(enriched) and args.sleep > 0:
+        if order < len(plan) and args.sleep > 0:
             logger.info("休息 %.0f 秒后进入下一门（降低请求密度）...", args.sleep)
             time.sleep(args.sleep)
 
