@@ -1,0 +1,434 @@
+"""
+multi.py - 多门课批量刷（一次登录，自动串行刷完，全程无人值守）
+
+为什么是「串行」而不是「并发」——三条硬约束，不是偷懒：
+  1) 平台单会话：同一账号在别处登录，会把这里的 token 顶掉（README「常见问题」已写明）。
+     开两个进程各登录一次，等于两个进程互相踢，最后两个都在 401 重登死循环。
+  2) 服务端按账号记录「当前学习位置」lastChapter + 视频锁：
+     auto_player 刷下一个视频前要先用 _end_video 结束上一个锁定的视频。
+     两个进程同时刷两门课时，A 切到视频 X、B 切到视频 Y，A 后面的上报会被算到 Y 上，
+     或者直接失败，两边进度都乱。
+  3) 上报本身就是「30 秒一帧、间隔 30 秒」按真实时间走的，并发省不了任何时间。
+
+所以本文件做的是：登录一次 → 依次处理多门课（每门都是断点续学、已完成自动跳过）。
+等价于「把 main.py 里选课那一步自动化，并循环 N 门」。
+
+用法：
+    python multi.py                    # 刷所有「未完成」课程
+    python multi.py --list             # 只列课程和各门进度，不刷
+    python multi.py --index 1,3,5      # 只刷第 1、3、5 门（序号来自 --list / --index 前的列表）
+    python multi.py --all              # 连「已完成」的课程也过一遍（已完成视频仍会跳过）
+    python multi.py --dry-run          # 只打印计划和耗时预估，不发任何请求
+    python multi.py --max 2            # 本次最多刷 2 门
+    python multi.py --interval 20      # 上报间隔改为 20 秒（默认 30）
+    python multi.py --debug            # 打印详细发包日志
+
+退出码：0 全部正常；1 有课程失败；2 参数/登录问题
+"""
+
+import argparse
+import json
+import logging
+import os
+import sys
+import time
+from datetime import datetime
+from typing import Dict, List, Optional, Tuple
+
+from login import BeeLineAuth
+from auto_player import AutoPlayer
+from course_fetcher import CourseFetcher
+
+# Windows 下 stdout 被管道接走时 Python 会用 GBK，中文/emoji 直接 UnicodeEncodeError
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+SESSION_FILE = os.path.join(BASE_DIR, "session.json")
+STAMP = datetime.now().strftime("%Y%m%d_%H%M%S")
+LOG_FILE = os.path.join(BASE_DIR, "batch_%s.log" % STAMP)
+SUMMARY_FILE = os.path.join(BASE_DIR, "batch_summary_%s.txt" % STAMP)
+
+logger = logging.getLogger("multi")
+logger.setLevel(logging.INFO)
+_fmt = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+_fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
+_fh.setFormatter(_fmt)
+_sh = logging.StreamHandler()
+_sh.setFormatter(_fmt)
+logger.addHandler(_fh)
+logger.addHandler(_sh)
+# 第三方库的噪声压掉，日志只留自己的
+logging.getLogger("urllib3").setLevel(logging.WARNING)
+
+
+# ---------------------------------------------------------------------------
+# 配置与登录
+# ---------------------------------------------------------------------------
+def load_config() -> Dict:
+    cfg = {
+        "username": "",
+        "password": "",
+        "report_interval": 30,
+        "random_delay": True,
+        "skip_completed": True,
+        "teachingClassId": "",
+        "teachingCourseId": "",
+        "userSsoId": "",
+    }
+    env_map = {
+        "BEELINE_USERNAME": "username",
+        "BEELINE_PASSWORD": "password",
+        "BEELINE_CLASS_ID": "teachingClassId",
+        "BEELINE_COURSE_ID": "teachingCourseId",
+        "BEELINE_SSO_ID": "userSsoId",
+    }
+    for env_var, key in env_map.items():
+        v = os.environ.get(env_var)
+        if v:
+            cfg[key] = v
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                cfg.update(json.load(f))
+        except Exception as e:
+            logger.warning("读取 config.json 失败（忽略）: %s", e)
+    return cfg
+
+
+def save_config(cfg: Dict):
+    """只回写账号密码，不动课程选择（自动选课由本文件负责）"""
+    try:
+        data = {}
+        if os.path.exists(CONFIG_FILE):
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        data["username"] = cfg.get("username", "")
+        data["password"] = cfg.get("password", "")
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.warning("保存 config.json 失败（不影响本次运行）: %s", e)
+
+
+def ensure_login(cfg: Dict) -> Optional[BeeLineAuth]:
+    auth = BeeLineAuth()
+    if auth.load_session(SESSION_FILE):
+        logger.info("✅ 复用已保存的会话（session.json）")
+        return auth
+
+    username = (cfg.get("username") or "").strip()
+    password = (cfg.get("password") or "").strip()
+    if not username or not password:
+        if not (sys.stdin and sys.stdin.isatty()):
+            logger.error("没有可用凭据：请先跑一次 main.py 生成 config.json，"
+                         "或设置环境变量 BEELINE_USERNAME / BEELINE_PASSWORD")
+            return None
+        username = username or input("用户名: ").strip()
+        password = password or input("密码: ").strip()
+        if not username or not password:
+            logger.error("账号或密码为空")
+            return None
+
+    ok, msg = auth.login(username, password)
+    if not ok:
+        logger.error("❌ 登录失败: %s", msg)
+        return None
+    logger.info("✅ 登录成功")
+    cfg["username"], cfg["password"] = username, password
+    save_config(cfg)
+    try:
+        auth.save_session(SESSION_FILE)
+    except Exception as e:
+        logger.warning("保存会话失败（不影响本次运行）: %s", e)
+    return auth
+
+
+def make_relogin(auth: BeeLineAuth, cfg: Dict):
+    """token 被顶掉（401）时用保存的账号密码重登；多个 player 共用同一个回调"""
+    def relogin() -> bool:
+        uname = cfg.get("username", "")
+        pwd = cfg.get("password", "")
+        if not uname or not pwd:
+            logger.error("没有保存账号密码，无法自动重新登录")
+            return False
+        for attempt in range(1, 4):
+            ok, msg = auth.login(uname, pwd)
+            if ok:
+                try:
+                    auth.save_session(SESSION_FILE)
+                except Exception:
+                    pass
+                logger.info("✅ 已自动重新登录")
+                return True
+            logger.warning("自动重新登录失败(%d/3): %s", attempt, msg)
+            if any(k in str(msg) for k in ("频繁", "稍后", "验证码")):
+                wait = 60 * attempt
+                logger.info("等待 %d 秒后重试...", wait)
+                time.sleep(wait)
+            else:
+                break
+        return False
+    return relogin
+
+
+# ---------------------------------------------------------------------------
+# 课程计划
+# ---------------------------------------------------------------------------
+def fmt_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return "%d小时%02d分" % (h, m)
+    if m:
+        return "%d分%02d秒" % (m, s)
+    return "%d秒" % s
+
+
+def parse_indexes(raw: str, total: int) -> Optional[List[int]]:
+    out = []
+    for part in (raw or "").replace("，", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if not part.isdigit():
+            print("序号只能写数字，收到：%s" % part)
+            return None
+        i = int(part)
+        if i < 1 or i > total:
+            print("序号超出范围（1-%d）：%d" % (total, i))
+            return None
+        if i not in out:
+            out.append(i)
+    return out
+
+
+def build_plan(courses, args) -> List[Tuple[int, object, float]]:
+    """返回 [(序号, CourseInfo, 预计剩余秒数)]"""
+    plan = []
+    for idx, course in enumerate(courses, 1):
+        if args.index:
+            continue
+        if course.is_completed and not args.all:
+            continue
+        plan.append((idx, course, 0.0))
+    if args.index:
+        picked = parse_indexes(args.index, len(courses))
+        if picked is None:
+            return []
+        for i in picked:
+            plan.append((i, courses[i - 1], 0.0))
+    return plan
+
+
+def estimate_remaining(fetcher: CourseFetcher, class_id: str) -> Tuple[float, int, int]:
+    """估算这门课剩余需要多久（秒），以及 (总视频数, 已完成数)"""
+    chapters = fetcher.fetch_chapters(class_id)
+    remain = 0.0
+    total = done = 0
+    for ch in chapters:
+        for v in ch.children:
+            total += 1
+            if v.is_completed:
+                done += 1
+                continue
+            left = float(v.total_time or 0) - float(v.study_time or 0)
+            remain += max(0.0, left)
+    return remain, total, done
+
+
+# ---------------------------------------------------------------------------
+def run_course(auth: BeeLineAuth, cfg: Dict, course, args, relogin) -> Dict:
+    player = AutoPlayer(
+        session=auth.get_session(),
+        class_id=course.class_id,
+        course_id=course.course_id,
+        sso_id=cfg.get("userSsoId", "") or "",
+        debug=args.debug,
+        relogin=relogin,
+    )
+    player.STEP_SIZE = args.step
+    player.REPORT_INTERVAL = args.interval
+
+    if not player.enter_class():
+        logger.error("❌ 进入课程失败：%s", course.course_name)
+        return {"ok": False, "stats": {}, "reason": "进入课程失败"}
+
+    stats = player.complete_all_videos(skip_completed=not args.redo)
+    return {"ok": True, "stats": stats, "reason": ""}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="芯位平台多课程批量刷（一次登录、串行、无人值守）",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="示例：\n"
+               "  python multi.py --list\n"
+               "  python multi.py --index 1,3,5\n"
+               "  python multi.py --dry-run\n",
+    )
+    parser.add_argument("--list", action="store_true", help="只列课程和进度，不刷课")
+    parser.add_argument("--index", help="只刷指定序号的课程，逗号分隔，如 1,3,5")
+    parser.add_argument("--all", action="store_true", help="连已完成的课程也列入（已完成视频仍跳过）")
+    parser.add_argument("--redo", action="store_true", help="不跳过已完成的视频（慎用，会重刷）")
+    parser.add_argument("--max", type=int, default=0, help="本次最多刷几门（0=不限）")
+    parser.add_argument("--interval", type=int, default=0, help="上报间隔秒数，默认沿用 config.json(30)")
+    parser.add_argument("--step", type=int, default=30, help="每次上报的步长秒数，默认 30")
+    parser.add_argument("--sleep", type=float, default=5.0, help="两门课之间休息秒数，默认 5")
+    parser.add_argument("--dry-run", action="store_true", help="只打印计划与耗时预估，不发刷课请求")
+    parser.add_argument("--debug", action="store_true", help="打印详细发包日志")
+    args = parser.parse_args()
+
+    if args.interval <= 0:
+        args.interval = 30
+
+    cfg = load_config()
+    auth = ensure_login(cfg)
+    if auth is None:
+        return 2
+
+    fetcher = CourseFetcher(auth.get_session())
+    courses = fetcher.fetch_course_list()
+    if not courses:
+        logger.error("❌ 没有取到课程列表（可能是接口改版，或账号下确实没有课程）")
+        return 2
+
+    # ---- 列表 ----
+    print("\n%s" % ("=" * 72))
+    print("📚 课程列表（共 %d 门）" % len(courses))
+    print("=" * 72)
+    for i, c in enumerate(courses, 1):
+        flag = "✅" if c.is_completed else "📖"
+        print("[%2d] %s %-28s %-10s 进度 %5.1f%%" % (
+            i, flag, (c.course_name or "")[:28], (c.teacher_name or "")[:10], c.progress_percent))
+    print("=" * 72)
+
+    if args.list:
+        return 0
+
+    # ---- 计划 ----
+    plan = build_plan(courses, args)
+    if not plan:
+        logger.info("没有需要处理的课程（都在 --all 之外，或序号没匹配上）")
+        return 0
+    if args.max and len(plan) > args.max:
+        logger.info("按 --max 只保留前 %d 门", args.max)
+        plan = plan[: args.max]
+
+    # ---- 预估 ----
+    total_remain = 0.0
+    enriched = []
+    for idx, course, _ in plan:
+        remain, total_v, done_v = estimate_remaining(fetcher, course.class_id)
+        enriched.append((idx, course, remain, total_v, done_v))
+        total_remain += remain
+
+    print("\n🗂️  本次计划（串行执行，共 %d 门）" % len(enriched))
+    print("-" * 72)
+    for idx, course, remain, total_v, done_v in enriched:
+        print("[%2d] %-26s 视频 %d/%d 已完成，预计还需 %s" % (
+            idx, (course.course_name or "")[:26], done_v, total_v, fmt_duration(remain)))
+    print("-" * 72)
+    print("⏱️  合计预计耗时：%s（按 1 倍速、间隔 %d 秒估算）" % (fmt_duration(total_remain), args.interval))
+    print("    期间电脑不能睡眠、窗口不能关；中断也没关系，下次运行会从断点继续。")
+    print("-" * 72)
+
+    if args.dry_run:
+        print("🔍 --dry-run：只做预估，未发送任何刷课请求。")
+        return 0
+
+    if total_remain <= 0:
+        logger.info("这些课程的视频都已完成，没有要刷的内容")
+        return 0
+
+    # ---- 执行 ----
+    relogin = make_relogin(auth, cfg)
+    results = []
+    started = time.time()
+
+    for order, (idx, course, remain, total_v, done_v) in enumerate(enriched, 1):
+        print("\n%s" % ("=" * 72))
+        print("▶️  [%d/%d] 开始：%s（约 %s）" % (order, len(enriched), course.course_name, fmt_duration(remain)))
+        print("=" * 72)
+        t0 = time.time()
+        try:
+            r = run_course(auth, cfg, course, args, relogin)
+        except KeyboardInterrupt:
+            print("\n⚠️ 收到中断，正在收尾...")
+            results.append({"course": course, "ok": False, "stats": {}, "reason": "用户中断",
+                            "elapsed": time.time() - t0})
+            break
+        except Exception as e:
+            logger.error("❌ 课程异常：%s: %s", type(e).__name__, e)
+            r = {"ok": False, "stats": {}, "reason": "%s: %s" % (type(e).__name__, e)}
+
+        r.update({"course": course, "elapsed": time.time() - t0})
+        results.append(r)
+        st = r.get("stats") or {}
+        if r["ok"]:
+            print("✅ 完成：完成 %s / 跳过 %s / 失败 %s，用时 %s" % (
+                st.get("completed_videos", 0), st.get("skipped_videos", 0),
+                st.get("failed_videos", 0), fmt_duration(r["elapsed"])))
+        else:
+            print("❌ 未完成：%s" % r["reason"])
+
+        if order < len(enriched) and args.sleep > 0:
+            logger.info("休息 %.0f 秒后进入下一门（降低请求密度）...", args.sleep)
+            time.sleep(args.sleep)
+
+    # ---- 汇总 ----
+    elapsed_all = time.time() - started
+    lines = []
+    lines.append("=" * 72)
+    lines.append("📊 批量刷课汇总")
+    lines.append("=" * 72)
+    lines.append("%-30s %8s %8s %8s %8s %10s" % ("课程", "完成", "跳过", "失败", "状态", "用时"))
+    ok_cnt = fail_cnt = 0
+    done_sum = skip_sum = fail_sum = 0
+    for r in results:
+        st = r.get("stats") or {}
+        done = st.get("completed_videos", 0)
+        skip = st.get("skipped_videos", 0)
+        fail = st.get("failed_videos", 0)
+        done_sum += done
+        skip_sum += skip
+        fail_sum += fail
+        status = "✅" if r["ok"] else "❌"
+        if r["ok"]:
+            ok_cnt += 1
+        else:
+            fail_cnt += 1
+        lines.append("%-30s %8d %8d %8d %8s %10s" % (
+            (r["course"].course_name or "")[:30], done, skip, fail, status, fmt_duration(r["elapsed"])))
+    lines.append("-" * 72)
+    lines.append("合计：%d 门成功 / %d 门失败；本次完成 %d 个视频，跳过 %d，失败 %d；总用时 %s" % (
+        ok_cnt, fail_cnt, done_sum, skip_sum, fail_sum, fmt_duration(elapsed_all)))
+    lines.append("=" * 72)
+
+    text = "\n".join(lines)
+    print("\n" + text)
+    try:
+        with open(SUMMARY_FILE, "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+        print("📄 汇总已保存：%s" % SUMMARY_FILE)
+        print("📄 详细日志：%s" % LOG_FILE)
+    except Exception as e:
+        logger.warning("写汇总文件失败: %s", e)
+
+    return 0 if fail_cnt == 0 else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\n⚠️ 程序被中断")
+        sys.exit(1)
+    except Exception as e:
+        logger.error("程序异常: %s", e, exc_info=True)
+        sys.exit(2)

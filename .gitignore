@@ -2,6 +2,7 @@
 config.json
 session.json
 *.log
+batch_summary_*.txt
 
 # Python
 __pycache__/
