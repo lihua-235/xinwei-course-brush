@@ -67,7 +67,7 @@ logger.setLevel(logging.INFO)
 logger.addHandler(logging.NullHandler())
 
 
-def setup_logging():
+def setup_logging(write_file: bool = True):
     """真正开跑时才建日志文件，并且要配 **根 logger**。
 
     踩过的坑：只给 `multi` 这个 logger 加 handler 是没用的——
@@ -75,19 +75,22 @@ def setup_logging():
     logging.getLogger(__name__) 打的，它们只往根 logger 冒泡。根 logger 没 handler，
     INFO 就直接被丢掉，于是"开始刷课"之后一片安静，像卡死了。
     main.py 用的是 logging.basicConfig（配根），所以那边一直正常。
+
+    write_file=False 时只输出到屏幕（--no-log：只读检查用，不产生日志垃圾）。
     """
     root = logging.getLogger()
     if getattr(root, "_multi_logging_ready", False):
         return
     root.setLevel(logging.INFO)
     fmt = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
-    try:
-        os.makedirs(LOG_DIR, exist_ok=True)
-        fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
-        fh.setFormatter(fmt)
-        root.addHandler(fh)
-    except Exception:
-        pass
+    if write_file:
+        try:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
+            fh.setFormatter(fmt)
+            root.addHandler(fh)
+        except Exception:
+            pass
     sh = logging.StreamHandler()
     sh.setFormatter(fmt)
     root.addHandler(sh)
@@ -295,8 +298,16 @@ def build_plan(records: List[Dict], picked: Optional[List[int]], include_done: b
     return out
 
 
+TOPUP_EPS = 2.0      # 「补时长」容差：差 2 秒以内当作已报满，免得为 1 秒反复折腾
+
+
 def estimate_remaining(fetcher: CourseFetcher, class_id: str) -> Tuple[float, int, int]:
-    """估算这门课剩余需要多久（秒），以及 (总视频数, 已完成数)"""
+    """估算这门课还要多久（秒），以及 (总视频数, 已完成数)
+
+    只算 status 未完成的视频：平台把 status=2 视为"已完成"，
+    而且实测**不再接受对这类视频的进度上报**（2026-12-10：给 status=2 的视频补报
+    974/974，接口回 data=2，但 studyTime 仍是 946，一格没动），所以时长零头补不了。
+    """
     chapters = fetcher.fetch_chapters(class_id)
     if not chapters:
         raise RuntimeError("章节列表为空")
@@ -309,7 +320,8 @@ def estimate_remaining(fetcher: CourseFetcher, class_id: str) -> Tuple[float, in
                 done += 1
                 continue
             left = float(v.total_time or 0) - float(v.study_time or 0)
-            remain += max(0.0, left)
+            if left > TOPUP_EPS:
+                remain += left
     if total == 0:
         raise RuntimeError("没解析到视频节点")
     return remain, total, done
@@ -607,6 +619,7 @@ def main() -> int:
     parser.add_argument("--index", help="直接指定顺序，逗号分隔，如 3,1,2（按输入顺序执行；不填则交互询问）")
     parser.add_argument("--all", action="store_true", help="连已完成的课程也列入（已完成视频仍跳过）")
     parser.add_argument("--redo", action="store_true", help="不跳过已完成的视频（慎用，会重刷）")
+
     parser.add_argument("--max", type=int, default=0, help="本次最多刷几门（0=不限）")
     parser.add_argument("--interval", type=int, default=0, help="上报间隔秒数，默认沿用 config.json(30)")
     parser.add_argument("--step", type=int, default=30, help="每次上报的步长秒数，默认 30")
@@ -620,6 +633,8 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="只打印计划与耗时预估，不发刷课请求")
     parser.add_argument("--reuse-only", action="store_true",
                         help="只复用 session.json，绝不重新登录（用来在刷课进行中安全地看进度，不会顶掉刷课窗口）")
+    parser.add_argument("--no-log", action="store_true",
+                        help="不写日志文件，只输出到屏幕（只读检查用，避免产生 batch_*.log 垃圾）")
     parser.add_argument("--debug", action="store_true", help="打印详细发包日志")
     parser.add_argument("--force", action="store_true",
                         help="无视单实例锁强行启动（只在确认另一个窗口已经真没了时用）")
@@ -637,7 +652,7 @@ def main() -> int:
         atexit.register(release_lock)
         print("🔒 已获得单实例锁（本窗口 PID %d）" % os.getpid())
 
-    setup_logging()
+    setup_logging(write_file=not getattr(args, 'no_log', False))
 
     cfg = load_config()
     auth = ensure_login(cfg, reuse_only=args.reuse_only)
