@@ -501,6 +501,98 @@ def run_course(auth: BeeLineAuth, cfg: Dict, course, args, relogin) -> Dict:
     return {"ok": True, "stats": stats, "reason": ""}
 
 
+# ---------------------------------------------------------------------------
+# 失败重试 / 断网熔断
+#   实况（2026-12-10 夜）：网络抖了 15 次（DNS 解析失败、读超时、连接被重置），
+#   而上游逻辑是「上报失败就放弃这个视频、跳到下一个」，于是 15 个视频被撂在半路，
+#   合计约 2.1 小时的进度没上报。更糟的是断网那几十秒里，它会飞快地把后面的视频
+#   逐个"失败"过去（日志里 03:08–03:09、06:53–06:54 就是两组连续失败）。
+#   所以这里加两层：① 网络不通就先等它恢复；② 有失败就把这门课重跑一轮（断点续学）。
+# ---------------------------------------------------------------------------
+BEELINE_HOST = "www.beeline-ai.com"
+
+
+def network_ok(timeout: float = 5.0) -> bool:
+    """能连上 443 就算通（DNS + TCP 一起验，比 requests 超时更快、更明确）"""
+    try:
+        import socket
+        with socket.create_connection((BEELINE_HOST, 443), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def wait_network(max_wait: int = 900, poll: int = 15) -> bool:
+    """网络断了就等着，最多等 max_wait 秒；恢复了返回 True"""
+    if network_ok():
+        return True
+    print("   📴 网络不通（DNS 解析或连不上 %s），暂停等待恢复（最多 %d 分钟，每 %d 秒探一次）..."
+          % (BEELINE_HOST, max_wait // 60, poll))
+    t0 = time.time()
+    while time.time() - t0 < max_wait:
+        time.sleep(poll)
+        if network_ok():
+            print("   📶 网络已恢复（等了约 %d 秒），继续" % int(time.time() - t0))
+            return True
+    print("   ⚠️ 等了 %d 分钟网络仍未恢复" % (max_wait // 60))
+    return False
+
+
+def retry_pause(failed: int, attempt: int, base: int) -> int:
+    """决定重试前歇多久：零星失败歇 30 秒；大批失败（≥3）按 base 翻倍，封顶 30 分钟"""
+    if failed < 3:
+        return 30
+    return int(min(base * (2 ** max(0, attempt - 1)), 1800))
+
+
+def run_course_with_retry(auth: BeeLineAuth, cfg: Dict, course, args, relogin,
+                          order: int = 1, total: int = 1) -> Dict:
+    """跑一门课；有视频上报失败就重跑这门（只补没走完的），最多 --retry 轮"""
+    attempts = 0
+    completed_sum = 0
+    skipped_max = 0
+    last = {}
+    started = time.time()
+    while True:
+        attempts += 1
+        if attempts > 1:
+            print("\n▶️  [%d/%d] %s —— 第 %d 轮补刷（断点续学，只补没走完的）"
+                  % (order, total, course.course_name, attempts))
+        r = run_course(auth, cfg, course, args, relogin)
+        st = r.get("stats") or {}
+        completed_sum += st.get("completed_videos", 0) or 0
+        # 跳过数不能累加：上一轮补完的视频，这一轮又会算进"跳过"，累加会翻倍
+        skipped_max = max(skipped_max, st.get("skipped_videos", 0) or 0)
+        last = r
+        failed = st.get("failed_videos", 0) or 0
+        if r.get("ok") and failed == 0:
+            break
+        if attempts > args.retry:
+            if failed:
+                print("   ⚠️ 已重试 %d 轮，仍有 %d 个视频没上报成功；先跳过本门（下次运行会从断点续）"
+                      % (args.retry, failed))
+            break
+        # 先确认网络（断网时别急着重试，白耗）
+        wait_network(max_wait=args.wait_network)
+        pause = retry_pause(failed, attempts, args.breaker_wait)
+        print("   🔁 本轮有 %d 个视频没上报成功，%d 秒后重试本门" % (failed, pause))
+        time.sleep(pause)
+
+    last_stats = last.get("stats") or {}
+    return {
+        "ok": bool(last.get("ok")),
+        "reason": last.get("reason", ""),
+        "attempts": attempts,
+        "stats": {
+            "total_videos": last_stats.get("total_videos", 0),
+            "completed_videos": completed_sum,
+            "skipped_videos": skipped_max,
+            "failed_videos": last_stats.get("failed_videos", 0),
+        },
+        "elapsed": time.time() - started,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="芯位平台多课批量刷：跑起来先列课程，你输数字排顺序，然后自动一门接一门刷完",
@@ -519,6 +611,12 @@ def main() -> int:
     parser.add_argument("--interval", type=int, default=0, help="上报间隔秒数，默认沿用 config.json(30)")
     parser.add_argument("--step", type=int, default=30, help="每次上报的步长秒数，默认 30")
     parser.add_argument("--sleep", type=float, default=5.0, help="两门课之间休息秒数，默认 5")
+    parser.add_argument("--retry", type=int, default=2,
+                        help="同一门课最多重刷几轮来补失败视频，默认 2（0=不重试）")
+    parser.add_argument("--breaker-wait", type=int, default=300,
+                        help="一轮里失败≥3 时，重试前歇的秒数基数（会翻倍，封顶 30 分钟），默认 300")
+    parser.add_argument("--wait-network", type=int, default=900,
+                        help="断网时最多等多久（秒），默认 900（15 分钟）")
     parser.add_argument("--dry-run", action="store_true", help="只打印计划与耗时预估，不发刷课请求")
     parser.add_argument("--reuse-only", action="store_true",
                         help="只复用 session.json，绝不重新登录（用来在刷课进行中安全地看进度，不会顶掉刷课窗口）")
@@ -683,7 +781,7 @@ def main() -> int:
         print("=" * 72)
         t0 = time.time()
         try:
-            r2 = run_course(auth, cfg, course, args, relogin)
+            r2 = run_course_with_retry(auth, cfg, course, args, relogin, order, len(plan))
         except KeyboardInterrupt:
             print("\n⚠️ 收到中断，正在收尾...")
             results.append({"course": course, "ok": False, "stats": {}, "reason": "用户中断",
@@ -691,17 +789,20 @@ def main() -> int:
             break
         except Exception as e:
             logger.error("❌ 课程异常：%s: %s", type(e).__name__, e)
-            r2 = {"ok": False, "stats": {}, "reason": "%s: %s" % (type(e).__name__, e)}
+            r2 = {"ok": False, "stats": {}, "reason": "%s: %s" % (type(e).__name__, e),
+                  "attempts": 0, "elapsed": time.time() - t0}
 
-        r2.update({"course": course, "elapsed": time.time() - t0})
+        r2.setdefault("elapsed", time.time() - t0)
+        r2["course"] = course
         results.append(r2)
         st = r2.get("stats") or {}
+        extra = ("（重试 %d 轮）" % r2["attempts"]) if r2.get("attempts", 1) > 1 else ""
         if r2["ok"]:
-            print("✅ 完成：完成 %s / 跳过 %s / 失败 %s，用时 %s" % (
-                st.get("completed_videos", 0), st.get("skipped_videos", 0),
+            print("✅ 完成%s：完成 %s / 跳过 %s / 失败 %s，用时 %s" % (
+                extra, st.get("completed_videos", 0), st.get("skipped_videos", 0),
                 st.get("failed_videos", 0), fmt_duration(r2["elapsed"])))
         else:
-            print("❌ 未完成：%s" % r2["reason"])
+            print("❌ 未完成%s：%s" % (extra, r2["reason"]))
 
         if order < len(plan) and args.sleep > 0:
             logger.info("休息 %.0f 秒后进入下一门（降低请求密度）...", args.sleep)
