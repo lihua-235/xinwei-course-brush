@@ -687,10 +687,17 @@ def main() -> int:
     if args.list:
         return 0
 
-    # ---- 交互式排序：默认就跑这一条路径（没有 --index 且是终端时）----
+    # ---- 选课：--index 直接给；否则终端里交互问；都没有就取全部待刷 ----
     interactive = False
     picked: Optional[List[int]] = None
-    if not args.index and sys.stdin and sys.stdin.isatty():
+    if args.index:
+        # 【修 bug】重构 build_plan 后这里一度漏了这步，导致 --index 传了也不生效、
+        # 顺序也不按输入走（实测 --index 12,15,7,8 仍按 7,8,12,15 执行）
+        picked = parse_indexes(args.index, len(records))
+        if not picked:
+            print("--index 里的序号无效，已退出")
+            return 2
+    elif sys.stdin and sys.stdin.isatty():
         interactive = True
         picked = interactive_pick(records)
         if picked is None:
